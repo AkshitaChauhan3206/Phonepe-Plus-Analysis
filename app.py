@@ -1,0 +1,385 @@
+"""Pulse Board: a Streamlit dashboard for the PhonePe Pulse data (2018 to 2022)."""
+
+import inspect
+
+import streamlit as st
+
+from src import charts, metrics, settings, theme
+from src import formatting as fmt
+from src.data_loader import (list_brands, list_districts, list_payment_types,
+                             list_states, list_years, load_tables)
+
+st.set_page_config(page_title="Pulse Board | Digital payments in India", layout="wide",
+                   initial_sidebar_state="expanded")
+theme.inject_css(st)
+
+
+@st.cache_data(show_spinner="Loading PhonePe data")
+def get_tables():
+    """Read the csv files once and keep them in memory."""
+    return load_tables()
+
+
+tables = get_tables()
+
+# Newer Streamlit versions use width="stretch", older ones use use_container_width
+STRETCH_PARAM = "width" in inspect.signature(st.plotly_chart).parameters
+
+
+def show(fig):
+    """Draw a Plotly figure that fills the column."""
+    config = {"displayModeBar": False}
+    if STRETCH_PARAM:
+        st.plotly_chart(fig, width="stretch", config=config)
+    else:
+        st.plotly_chart(fig, use_container_width=True, config=config)
+
+
+def title(text, note=None):
+    """Heading above a chart, with an optional grey note."""
+    st.markdown(f'<div class="chart-title">{text}</div>', unsafe_allow_html=True)
+    if note:
+        st.markdown(f'<div class="chart-note">{note}</div>', unsafe_allow_html=True)
+
+
+def change(new, old):
+    """Percent change, or None when it cannot be worked out."""
+    if old is None or old != old or new != new or old == 0:
+        return None
+    return (new / old - 1) * 100
+
+
+def kpi(label, value_text, delta, compare_text):
+    """HTML of one KPI tile with the change against the comparison year."""
+    if delta is None:
+        css, text = "flat", "no comparison"
+    else:
+        css = "up" if delta >= 0 else "down"
+        text = f"{fmt.percent(delta)} vs {compare_text}"
+    return (f'<div class="kpi"><div class="kpi-label">{label}</div>'
+            f'<div class="kpi-value">{value_text}</div>'
+            f'<div class="kpi-delta {css}">{text}</div></div>')
+
+
+def plain_kpi(label, value_text, note):
+    """HTML of a KPI tile with a grey note."""
+    return (f'<div class="kpi"><div class="kpi-label">{label}</div>'
+            f'<div class="kpi-value">{value_text}</div>'
+            f'<div class="kpi-delta flat">{note}</div></div>')
+
+
+# The twelve dropdowns of the control panel
+years = list_years(tables)
+state_lookup = {name: key for key, name in list_states(tables)}
+
+with st.sidebar:
+    st.markdown('<p class="panel-title">Control panel</p>'
+                '<p class="panel-sub">Twelve dropdowns change every chart on the page.</p>',
+                unsafe_allow_html=True)
+    year = st.selectbox("1. Year", years, index=len(years) - 1)
+    quarter_label = st.selectbox("2. Quarter", settings.QUARTER_CHOICES)
+    metric_name = st.selectbox("3. Map and ranking metric", list(settings.METRICS))
+    state_label = st.selectbox("4. State or union territory", ["All India"] + list(state_lookup))
+    type_label = st.selectbox("5. Payment type", ["All payment types"] + list_payment_types(tables))
+    brand_label = st.selectbox("6. Mobile brand", ["All brands"] + list_brands(tables))
+
+    state_key = state_lookup.get(state_label)
+    district_options = ["All districts"] + (list_districts(tables, state_key) if state_key else [])
+    district_label = st.selectbox("7. District", district_options, key=f"district_{state_key}")
+
+    other_years = [y for y in years if y != year]
+    default_compare = other_years.index(year - 1) if (year - 1) in other_years else 0
+    compare_year = st.selectbox("8. Compare with year", other_years, index=default_compare,
+                                key=f"compare_{year}")
+    top_n = st.selectbox("9. Show top", settings.TOP_N_CHOICES, index=1)
+    order = st.selectbox("10. Ranking order", settings.ORDER_CHOICES)
+    growth_mode = st.selectbox("11. Growth view", settings.GROWTH_CHOICES)
+    label_mode = st.selectbox("12. Map labels", settings.LABEL_CHOICES)
+
+# Turn the dropdown choices into values the calculations understand
+quarter = None if quarter_label == "All quarters" else int(quarter_label[1])
+trans_type = None if type_label.startswith("All") else type_label
+brand = None if brand_label == "All brands" else brand_label
+district = None if district_label == "All districts" else district_label
+spec = settings.METRICS[metric_name]
+key, kind, divisor = spec["key"], spec["kind"], spec["divisor"]
+additive = key in ("amount", "trans_counts", "users")
+scope_name = state_label if state_key else "All India"
+period_text = f"{year} full year" if quarter is None else f"{year} Q{quarter}"
+compare_text = f"{compare_year}" if quarter is None else f"{compare_year} Q{quarter}"
+
+# Numbers for the selected period and for the comparison year
+state_df = metrics.state_table(tables, year, quarter, trans_type, brand)
+snapshot = state_df.attrs.get("snapshot")
+now = metrics.scope_totals(tables, year, quarter, state_key, trans_type, brand)
+then = metrics.scope_totals(tables, compare_year, quarter, state_key, trans_type, brand)
+
+# Table used by the map and the ranking
+valid = state_df.copy()
+valid["value"] = valid[key]
+valid = valid[valid["value"].notna()]
+if additive:
+    valid = valid[valid["value"] > 0]
+valid["rank"] = valid["value"].rank(ascending=False, method="min").astype(int)
+total_value = valid["value"].sum()
+valid["hover"] = [
+    f"<b>{s}</b><br>{spec['words'].capitalize()}: {fmt.by_kind(kind, v)}"
+    + (f"<br>{v / total_value * 100:.1f}% of India" if additive else "")
+    + f"<br>Rank {r} of {len(valid)}"
+    for s, v, r in zip(valid["state"], valid["value"], valid["rank"])
+]
+
+# Page heading and one sentence that tells the main story
+st.markdown('<p class="page-title">Digital payments across India</p>'
+            '<p class="page-sub">PhonePe Pulse data from 2018 to 2022. '
+            'Use the control panel on the left to change the view.</p>', unsafe_allow_html=True)
+
+top_row = valid.sort_values("value", ascending=False).iloc[0]
+story = (f"In {period_text}, <b>{top_row['state']}</b> had the highest {spec['words']} "
+         f"at {fmt.by_kind(kind, top_row['value'])}")
+if additive:
+    story += f", which is {top_row['value'] / total_value * 100:.1f}% of India"
+story += "."
+india_now = metrics.scope_totals(tables, year, quarter, None, trans_type, brand)[key]
+india_then = metrics.scope_totals(tables, compare_year, quarter, None, trans_type, brand)[key]
+india_change = change(india_now, india_then)
+if india_change is not None:
+    story += (f" Across India, {spec['words']} changed by <b>{fmt.percent(india_change)}</b> "
+              f"compared with {compare_text}.")
+st.markdown(f'<div class="story">{story}</div>', unsafe_allow_html=True)
+
+if brand and snapshot != (year, 4 if quarter is None else quarter):
+    st.caption(f"Brand data ends in 2022 Q1, so user numbers show {snapshot[0]} Q{snapshot[1]}.")
+
+# KPI tiles for the chosen scope
+st.caption(f"KPIs for {scope_name}, {period_text}")
+tiles = st.columns(5)
+tile_info = [
+    ("Money moved", fmt.money(now["amount"]), change(now["amount"], then["amount"])),
+    ("Transactions", fmt.count(now["trans_counts"]), change(now["trans_counts"], then["trans_counts"])),
+    ("Average payment", fmt.rupee(now["avg_value"]), change(now["avg_value"], then["avg_value"])),
+    ("Registered users", fmt.count(now["users"]), change(now["users"], then["users"])),
+    ("Transactions per user", fmt.ratio(now["trans_per_user"]),
+     change(now["trans_per_user"], then["trans_per_user"])),
+]
+for column, (label, value_text, delta) in zip(tiles, tile_info):
+    column.markdown(kpi(label, value_text, delta, compare_text), unsafe_allow_html=True)
+
+# The map and the ranking side by side
+st.write("")
+map_col, rank_col = st.columns([2.1, 1])
+with map_col:
+    st.markdown(f'<div class="stage-head">{metric_name} by state, {period_text}</div>'
+                '<div class="stage-note">A bigger and brighter dot means a higher value. '
+                'A white ring marks the state you picked.</div>', unsafe_allow_html=True)
+    show(charts.india_map(valid, label_mode, state_label if state_key else None))
+with rank_col:
+    side = "Highest" if order == "Highest first" else "Lowest"
+    title(f"{side} {top_n} states", f"{metric_name}, {period_text}")
+    ranked = valid.sort_values("value", ascending=(order == "Lowest first")).head(top_n)
+    show(charts.ranked_bars(ranked, "state", "value", kind, divisor,
+                            highlight=state_label if state_key else None,
+                            height=max(420, 36 * len(ranked) + 40)))
+
+st.write("")
+tab_growth, tab_pay, tab_district, tab_top, tab_users, tab_data = st.tabs([
+    "Growth and trends", "Payment types", "States and districts",
+    "Top performers", "Phones and users", "Data and notes"])
+
+# Quarter and year tables of the chosen scope, used by several tabs
+qt = metrics.quarterly_table(tables, state_key, trans_type, brand)
+yt = metrics.yearly_table(qt)
+
+with tab_growth:
+    left, right = st.columns(2)
+    with left:
+        title(f"{metric_name} each quarter", f"{scope_name}, in {spec['unit']}")
+        show(charts.area_line(qt["period"], qt[key], kind, y_title=spec["unit"], divisor=divisor))
+    with right:
+        if growth_mode == "Year on year":
+            title("Year on year growth", f"{metric_name}, {scope_name}")
+            g = metrics.growth_percent(yt[key])
+            keep = g.notna()
+            show(charts.percent_bars([str(y) for y in yt["year"][keep]], g[keep].tolist()))
+        elif growth_mode == "Quarter on quarter":
+            title("Quarter on quarter growth", f"{metric_name}, {scope_name}")
+            g = metrics.growth_percent(qt[key])
+            keep = g.notna()
+            show(charts.percent_bars(qt["period"][keep].tolist(), g[keep].tolist()))
+        else:
+            title(f"Compound growth per year, {compare_year} and {year}",
+                  f"{metric_name}, states with the {side.lower()} growth")
+            sg = metrics.state_growth(tables, key, year, compare_year, quarter,
+                                      trans_type, brand).dropna(subset=["cagr_pct"])
+            sg = sg.sort_values("cagr_pct", ascending=(order == "Lowest first")).head(top_n)
+            show(charts.percent_bars(sg["state"].tolist(), sg["cagr_pct"].tolist(),
+                                     horizontal=True, height=max(330, 34 * len(sg) + 40)))
+
+    # Compound growth of the whole data period for the three main numbers
+    first, last = yt.iloc[0], yt.iloc[-1]
+    gap = int(last["year"] - first["year"])
+    cagr_tiles = st.columns(3)
+    for column, (label, col) in zip(cagr_tiles, [("Money moved", "amount"),
+                                                 ("Transactions", "trans_counts"),
+                                                 ("Registered users", "users")]):
+        value = metrics.cagr(first[col], last[col], gap)
+        column.markdown(plain_kpi(f"{label}: compound growth per year",
+                                  fmt.percent(value, signed=False),
+                                  f"{int(first['year'])} to {int(last['year'])}, {scope_name}"),
+                        unsafe_allow_html=True)
+
+    left, right = st.columns([1, 1])
+    with left:
+        title("Quarter pattern", f"{metric_name} by year and quarter, in {spec['unit']}")
+        pivot = qt.pivot(index="year", columns="quarter", values=key)
+        show(charts.season_heatmap(pivot, divisor))
+    with right:
+        title("Year summary", scope_name)
+        summary = yt.copy()
+        summary["Money growth"] = metrics.growth_percent(summary["amount"]).map(fmt.percent)
+        summary["Transaction growth"] = metrics.growth_percent(summary["trans_counts"]).map(fmt.percent)
+        summary["Money moved"] = summary["amount"].map(fmt.money)
+        summary["Transactions"] = summary["trans_counts"].map(fmt.count)
+        summary["Registered users"] = summary["users"].map(fmt.count)
+        summary["Year"] = summary["year"].astype(str)
+        st.dataframe(summary[["Year", "Money moved", "Money growth", "Transactions",
+                              "Transaction growth", "Registered users"]], hide_index=True)
+
+with tab_pay:
+    st.caption("This tab always shows every payment type so they can be compared.")
+    mix = metrics.payment_mix(tables, year, quarter, state_key)
+    trend = metrics.payment_trend(tables, state_key)
+    left, right = st.columns(2)
+    with left:
+        title("Share of money moved", f"{scope_name}, {period_text}")
+        show(charts.donut(mix["trans_type"], mix["amount"]))
+    with right:
+        title("Average payment size", "Rupees per transaction")
+        show(charts.ranked_bars(mix.sort_values("avg_value", ascending=False),
+                                "trans_type", "avg_value", "rupee"))
+    left, right = st.columns(2)
+    with left:
+        title("Share of money moved by year", scope_name)
+        show(charts.stacked_share(trend, "year", "trans_type", "amount_share"))
+    with right:
+        title("Share of transactions by year", scope_name)
+        show(charts.stacked_share(trend, "year", "trans_type", "count_share"))
+
+with tab_district:
+    dt = metrics.district_table(tables, year, quarter, state_key)
+    dt["value"] = dt[key]
+    dt = dt[dt["value"].notna()]
+    dt["label"] = dt["district_name"] if state_key else dt["district_name"] + " (" + dt["state"] + ")"
+    ranked_d = dt.sort_values("value", ascending=(order == "Lowest first")).head(top_n)
+    left, right = st.columns(2)
+    with left:
+        title(f"{side} {top_n} districts", f"{metric_name}, {scope_name}, {period_text}")
+        show(charts.ranked_bars(ranked_d, "label", "value", kind, divisor,
+                                highlight=district,
+                                height=max(300, 34 * len(ranked_d) + 40)))
+        st.caption("District files do not split by payment type or phone brand.")
+    with right:
+        if state_key:
+            india_q = metrics.quarterly_table(tables, None, trans_type, brand)
+            share = qt["amount"].values / india_q["amount"].values * 100
+            title("Share of India", f"{state_label} share of all money moved")
+            show(charts.multi_line(qt["period"], [(f"{state_label} share", share, theme.SAFFRON)],
+                                   y_suffix="%"))
+        else:
+            title("Five biggest states over time", "Money moved, Rs crore")
+            lines = []
+            for i, state_id in enumerate(state_df.nlargest(5, "amount")["states"]):
+                series = metrics.quarterly_table(tables, state_id, trans_type)
+                name = state_df.loc[state_df["states"] == state_id, "state"].iloc[0]
+                lines.append((name, series["amount"] / 1e7,
+                              theme.CATEGORY_COLORS[i % len(theme.CATEGORY_COLORS)]))
+            show(charts.multi_line(qt["period"], lines))
+
+    if state_key and district:
+        st.write("")
+        row = dt[dt["district_name"] == district]
+        dq = metrics.district_quarterly(tables, state_key, district)
+        title(f"District in focus: {district}", f"{state_label}, {period_text}")
+        if len(row):
+            r = row.iloc[0]
+            state_amount = dt["amount"].sum()
+            district_tiles = st.columns(4)
+            infos = [("Money moved", fmt.money(r["amount"])),
+                     ("Transactions", fmt.count(r["trans_counts"])),
+                     ("Registered users", fmt.count(r["users"])),
+                     ("Share of state money", fmt.percent(
+                         r["amount"] / state_amount * 100 if state_amount else None, signed=False))]
+            for column, (label, value_text) in zip(district_tiles, infos):
+                column.markdown(plain_kpi(label, value_text, state_label), unsafe_allow_html=True)
+        title("Money moved each quarter", f"{district}, Rs crore")
+        show(charts.area_line(dq["period"], dq["amount"], "money", theme.SAFFRON,
+                              y_title="Rs crore", divisor=1e7))
+    elif state_key:
+        rank_now = valid.loc[valid["state"] == state_label, "rank"]
+        if len(rank_now):
+            st.caption(f"{state_label} ranks {int(rank_now.iloc[0])} of {len(valid)} "
+                       f"states for {metric_name.lower()}. Pick a district in the control panel "
+                       "to open it.")
+
+with tab_top:
+    top_trans, top_users, q_used = metrics.top_lists(tables, year, quarter, state_key, top_n)
+    st.caption(f"The top files are quarterly. Showing {year} Q{q_used}.")
+    suffix = "" if state_key else " (" + top_trans["state"] + ")"
+    top_trans = top_trans.assign(label=top_trans["district_name"] + suffix)
+    suffix_u = "" if state_key else " (" + top_users["state"] + ")"
+    top_users = top_users.assign(label=top_users["district_name"] + suffix_u)
+    left, right = st.columns(2)
+    with left:
+        title("Top districts by money moved", scope_name)
+        show(charts.ranked_bars(top_trans, "label", "amount", "money", 1e7,
+                                height=max(300, 34 * len(top_trans) + 40)))
+    with right:
+        title("Top districts by registered users", scope_name)
+        show(charts.ranked_bars(top_users, "label", "registered_user_counts", "count", 1e5,
+                                height=max(300, 34 * len(top_users) + 40)))
+
+with tab_users:
+    st.caption("Phone brand data in the source files ends in 2022 Q1.")
+    brands, bsnap = metrics.brand_table(tables, year, quarter, state_key)
+    left, right = st.columns(2)
+    with left:
+        title("Phone brands by share of users", f"{scope_name}, {bsnap[0]} Q{bsnap[1]}")
+        show(charts.ranked_bars(brands.head(top_n), "brand", "share", "share",
+                                height=max(300, 34 * min(top_n, len(brands)) + 40)))
+    with right:
+        title("Brand share over time", scope_name)
+        show(charts.share_area(metrics.brand_trend(tables, state_key)))
+    left, right = st.columns(2)
+    with left:
+        title("Registered users each quarter", f"{scope_name}, in lakh users")
+        show(charts.area_line(qt["period"], qt["users"], "count", theme.SAFFRON,
+                              y_title="lakh users", divisor=1e5))
+    with right:
+        title("Transactions per registered user", f"{scope_name}, a simple measure of engagement")
+        show(charts.area_line(qt["period"], qt["trans_per_user"], "ratio",
+                              y_title="transactions per user"))
+    title("Users and money moved for every state", "Both axes use a log scale")
+    scatter_df = state_df[(state_df["users"] > 0) & (state_df["amount"] > 0)]
+    show(charts.state_scatter(scatter_df, state_label if state_key else None))
+
+with tab_data:
+    table = state_df[["state", "amount", "trans_counts", "users", "avg_value",
+                      "amount_per_user", "trans_per_user"]].copy()
+    table = table.sort_values("amount", ascending=False).round(2)
+    table.columns = ["State", "Amount (Rs)", "Transactions", "Registered users",
+                     "Average payment (Rs)", "Amount per user (Rs)", "Transactions per user"]
+    title("State table", f"{period_text}, after your payment type and brand choices")
+    st.dataframe(table, hide_index=True)
+    st.download_button("Download this table as csv", table.to_csv(index=False).encode("utf-8"),
+                       file_name=f"pulse_states_{year}.csv", mime="text/csv")
+    with st.expander("About the data and the units"):
+        st.markdown(
+            "- Source: PhonePe Pulse files given with the project, 36 states and union "
+            "territories, 723 districts, 2018 Q1 to 2022 Q4.\n"
+            "- Amounts are in rupees. 1 lakh is 1,00,000 and 1 crore is 1,00,00,000. "
+            "L Cr means lakh crore.\n"
+            "- Registered users is a running total, so a year shows its last quarter and is "
+            "never added across quarters.\n"
+            "- Money moved is the value of payments. It is not the revenue of PhonePe.\n"
+            "- Transactions per user is used as a simple measure of engagement.\n"
+            "- Map bubbles sit at the centre of each state. Boundaries are not drawn exactly.")
