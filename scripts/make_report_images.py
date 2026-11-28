@@ -15,7 +15,7 @@ import matplotlib.patheffects as effects
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.patches import FancyBboxPatch
 
-from src import insights, metrics, settings
+from src import boundaries, insights, metrics, settings
 from src.data_loader import load_tables
 
 # Colours that match the dashboard
@@ -201,29 +201,42 @@ def fig_avg_payment(story, pay):
 
 
 def bubble_map(df, column, title, name, divisor, unit):
-    """Bubble map of India placed by latitude and longitude."""
+    """Map of India. With a border file the states are filled and outlined, otherwise bubbles are used."""
     fig, ax = plt.subplots(figsize=(6.6, 6.6))
     ax.set_facecolor("#0A1228")
     values = df[column]
-    sizes = 30 + 1500 * np.sqrt(values / values.max())
-    order = np.argsort(-values.values)
-    ax.scatter(df["lon"].values[order], df["lat"].values[order], s=sizes.values[order],
-               c=np.sqrt(values / values.max()).values[order], cmap=GLOW, vmin=0, vmax=1,
-               alpha=0.9, edgecolor="white", linewidth=0.4)
-    for _, row in df.nlargest(14, column).iterrows():
-        label = ax.text(row["lon"], row["lat"] - 1.7, row["state"], color="white", fontsize=6.5,
-                        ha="center")
+    scaled = np.sqrt(values / values.max())
+    states = boundaries.load_states()
+    if states:
+        by_key = dict(zip(df["states"], scaled))
+        for feature, key in zip(states["geojson"]["features"], states["keys"]):
+            color = GLOW(by_key[key]) if key in by_key else "#16234A"
+            for ring in boundaries._rings_of(feature["geometry"]):
+                xs, ys = zip(*[(point[0], point[1]) for point in ring])
+                ax.fill(xs, ys, facecolor=color, edgecolor="#7C94D6", linewidth=0.5)
+        ax.autoscale()
+        ax.set_aspect(1.1)
+        footer = "Darker to brighter fill means a higher value"
+    else:
+        order = np.argsort(-values.values)
+        ax.scatter(df["lon"].values[order], df["lat"].values[order], s=(30 + 1500 * scaled).values[order],
+                   c=scaled.values[order], cmap=GLOW, vmin=0, vmax=1, alpha=0.9, edgecolor="white",
+                   linewidth=0.4, zorder=3)
+        ax.set_xlim(67, 98.5)
+        ax.set_ylim(6, 37.5)
+        ax.set_aspect(1.1)
+        footer = "Each bubble sits at the centre of its state"
+    for _, row in df.nlargest(12, column).iterrows():
+        label = ax.text(row["lon"], row["lat"], row["state"], color="white", fontsize=6.5, ha="center",
+                        zorder=5)
         label.set_path_effects([effects.withStroke(linewidth=2.2, foreground="#0A1228")])
-    ax.set_xlim(67, 98.5)
-    ax.set_ylim(6, 37.5)
-    ax.set_aspect(1.1)
-    ax.grid(color="#1E2B52")
+    ax.grid(False)
     ax.set_xticks([])
     ax.set_yticks([])
     for side in ax.spines.values():
         side.set_visible(False)
     ax.set_title(title, color=INK)
-    ax.text(98, 6.4, "Each bubble sits at the centre of its state", color="#8FA0CC", fontsize=6.5, ha="right")
+    fig.text(0.5, 0.06, footer, color="#6B7AA8", fontsize=7, ha="center")
     save(fig, name)
 
 
@@ -250,6 +263,39 @@ def fig_concentration(state):
     ax.set_title("Share of the five biggest states")
     ax.grid(False)
     save(fig, "fig10_concentration.png")
+
+
+def fig_pareto(state):
+    """Money moved by state with the running share of India."""
+    data = state["now"].head(15).reset_index(drop=True)
+    running = data["amount_share"].cumsum()
+    fig, ax = plt.subplots(figsize=(8.5, 4))
+    ax.bar(data["state"], data["amount"] / 1e12, color=BLUE)
+    ax.set_ylabel("Money moved in 2022 (₹ lakh crore)")
+    ax.tick_params(axis="x", rotation=60)
+    ax2 = ax.twinx()
+    ax2.plot(data["state"], running, color=SAFFRON, marker="o", lw=2.5)
+    ax2.axhline(80, color=GREY, lw=0.8, ls="--")
+    ax2.set_ylim(0, 105)
+    ax2.set_ylabel("Running share of India (%)")
+    ax2.grid(False)
+    ax2.spines["right"].set_visible(True)
+    ax.set_title("A few states carry most of the money")
+    save(fig, "fig18_pareto.png")
+
+
+def fig_spread(tables):
+    """Spread of transactions per user across states in each year."""
+    data = metrics.engagement_spread(tables)
+    years = sorted(data["year"].unique())
+    fig, ax = plt.subplots(figsize=(7.5, 3.8))
+    box_plot = ax.boxplot([data[data["year"] == y]["trans_per_user"] for y in years], tick_labels=years,
+                          patch_artist=True, showmeans=True, widths=0.5)
+    for patch in box_plot["boxes"]:
+        patch.set(facecolor=SAFFRON, alpha=0.6, edgecolor=INK)
+    ax.set_ylabel("Transactions per registered user")
+    ax.set_title("Engagement of the 36 states in each year")
+    save(fig, "fig19_engagement_spread.png")
 
 
 def fig_growth_states(state):
@@ -365,9 +411,7 @@ def main():
     users = insights.user_story(tables)
     dist = insights.district_story(tables)
 
-    fig_workflow()
     fig_data_map(tables)
-    fig_layout()
     fig_national(story)
     fig_yoy(story)
     fig_payment(pay)
@@ -375,7 +419,7 @@ def main():
     bubble_map(state["now"], "amount", "Money moved in 2022 (bigger and brighter is more)",
                "fig08_map_money.png", 1e12, "lakh crore")
     fig_top_states(state)
-    fig_concentration(state)
+    fig_pareto(state)
     fig_growth_states(state)
     bubble_map(users["users_now"], "users", "Registered users in 2022 Q4",
                "fig12_map_users.png", 1e5, "lakh")
@@ -384,6 +428,7 @@ def main():
     fig_districts(dist)
     fig_scatter(tables)
     fig_heatmap(story)
+    fig_spread(tables)
 
 
 if __name__ == "__main__":

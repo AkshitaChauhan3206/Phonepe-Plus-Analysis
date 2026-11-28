@@ -274,3 +274,28 @@ def build_district_master(tables):
         columns={"registered_user_counts": "users"})
     out = trans.merge(users, on=["states", "district_name", "year", "quarter"], how="left")
     return add_ratios(out)
+
+
+def payment_quarterly(tables, state=None):
+    """Amount and count of each payment type in every quarter."""
+    df = tables["aggregated_transaction"]
+    if state:
+        df = df[df["states"] == state]
+    out = df.groupby(["period", "trans_type"], as_index=False)[["trans_counts", "amount"]].sum()
+    return out.sort_values("period").reset_index(drop=True)
+
+
+def engagement_spread(tables):
+    """Transactions per registered user of every state in each year (year of payments over year end users)."""
+    frames = []
+    for year in sorted(tables["aggregated_transaction"]["year"].unique()):
+        table = state_table(tables, int(year), None)
+        frames.append(table[["state", "trans_per_user"]].assign(year=str(int(year))))
+    return pd.concat(frames, ignore_index=True)
+
+
+def pareto_table(state_df, key):
+    """States sorted from big to small with the running share of the total."""
+    out = state_df[state_df[key] > 0].sort_values(key, ascending=False).reset_index(drop=True)
+    out["cumulative_share"] = out[key].cumsum() / out[key].sum() * 100
+    return out
