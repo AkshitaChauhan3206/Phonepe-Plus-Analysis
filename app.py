@@ -34,13 +34,19 @@ borders = get_borders()
 STRETCH_PARAM = "width" in inspect.signature(st.plotly_chart).parameters
 
 
+# Every chart gets its own key, because two charts with the same data would get the same id
+chart_counter = [0]
+
+
 def show(fig):
     """Draw a Plotly figure that fills the column."""
     config = {"displayModeBar": False}
+    chart_counter[0] += 1
+    key = f"chart_{chart_counter[0]}"
     if STRETCH_PARAM:
-        st.plotly_chart(fig, width="stretch", config=config)
+        st.plotly_chart(fig, width="stretch", config=config, key=key)
     else:
-        st.plotly_chart(fig, use_container_width=True, config=config)
+        st.plotly_chart(fig, use_container_width=True, config=config, key=key)
 
 
 def section(text, note=None):
