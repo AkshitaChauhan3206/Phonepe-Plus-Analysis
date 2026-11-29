@@ -213,9 +213,10 @@ for column, (label, value_text, delta, column_name) in zip(st.columns(6), tile_i
     column.markdown(kpi(label, value_text, delta, compare_text,
                         charts.sparkline_svg(qt[column_name].tolist())), unsafe_allow_html=True)
 
-# The India map and the ranking
+# The India map and the ranking. The map is kept compact so the box has no big empty areas.
+MAP_HEIGHT = 540
 section("India map", f"{metric_name} by state, {period_text}")
-map_col, rank_col = st.columns([2.1, 1])
+map_col, rank_col = st.columns([1.1, 1])
 with map_col:
     note = ("Darker to brighter fill means a higher value. The white outline is the state you picked."
             if borders else "Bigger and brighter dot means a higher value. The white ring is the state you "
@@ -223,12 +224,12 @@ with map_col:
     st.markdown(f'<div class="stage-head">{metric_name}, {period_text}</div>'
                 f'<div class="stage-note">{note}</div>', unsafe_allow_html=True)
     show(charts.india_map(valid, label_mode, state_label if state_key else None, borders=borders,
-                          value_text=lambda v: fmt.by_kind(kind, v)))
+                          value_text=lambda v: fmt.by_kind(kind, v), height=MAP_HEIGHT))
 with rank_col:
     title(f"{side} {top_n} states", f"{metric_name}, {period_text}")
     show(charts.ranked_bars(ranked, "state", "value", kind, divisor,
                             highlight=state_label if state_key else None,
-                            height=max(520, 38 * len(ranked) + 50)))
+                            height=max(MAP_HEIGHT - 70, 36 * len(ranked) + 40)))
 
 tab_over, tab_growth, tab_pay, tab_geo, tab_users, tab_data = st.tabs([
     "Overview", "Growth and trends", "Payment types", "Geography and districts",
